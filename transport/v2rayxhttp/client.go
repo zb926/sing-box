@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/http2transport"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -51,6 +52,8 @@ const (
 var _ adapter.V2RayClientTransport = (*Client)(nil)
 
 type Client struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
 	transport  http.RoundTripper
@@ -119,13 +122,16 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		}
 	} else {
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		transport = &http2.Transport{
-			DialTLSContext: func(ctx context.Context, network string, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-				return tlsDialer.DialTLSContext(ctx, serverAddr)
-			},
-			IdleConnTimeout: 30 * time.Second,
-			ReadIdleTimeout: 30 * time.Second,
+		h2Transport, err := http2transport.New()
+		if err != nil {
+			return nil, err
 		}
+		h2Transport.DialTLSContext = func(ctx context.Context, network string, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+			return tlsDialer.DialTLSContext(ctx, serverAddr)
+		}
+		h2Transport.IdleConnTimeout = 30 * time.Second
+		h2Transport.ReadIdleTimeout = 30 * time.Second
+		transport = h2Transport
 	}
 	var requestURL url.URL
 	if tlsConfig == nil {
@@ -148,7 +154,10 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	if host == "" {
 		host = serverAddr.AddrString()
 	}
+	lifetimeContext, lifetimeCancel := context.WithCancel(ctx)
 	return &Client{
+		ctx:        lifetimeContext,
+		cancel:     lifetimeCancel,
 		dialer:     dialer,
 		serverAddr: serverAddr,
 		transport:  transport,
@@ -161,44 +170,62 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	// A dial context may be canceled as soon as dialing succeeds. Preserve its
+	// values, but give the established HTTP streams their own bounded lifetime.
+	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopDialCancel := context.AfterFunc(ctx, cancel)
+	defer stopDialCancel()
+	stopClientCancel := func() bool { return true }
+	if c.ctx != nil {
+		stopClientCancel = context.AfterFunc(c.ctx, cancel)
+	}
+	conn := &clientConn{reader: &waitReadCloser{wait: make(chan struct{})}, cancel: func() { cancel(); stopClientCancel() }}
+	success := false
+	defer func() {
+		if !success {
+			conn.Close()
+		}
+	}()
 	mode := c.options.mode
 	sessionID := ""
 	if mode != modeStreamOne {
 		sessionID = randomSessionID()
 	}
-	reader, writer := io.Pipe()
-	conn := &clientConn{
-		writer: writer,
-		reader: &waitReadCloser{wait: make(chan struct{})},
-	}
 	if mode == modeStreamOne {
-		err := c.openStream(ctx, c.requestURL, sessionID, reader, false, conn.reader, conn)
-		if err != nil {
+		reader, writer := io.Pipe()
+		conn.writer = writer
+		if err := c.openStream(streamCtx, c.requestURL, sessionID, reader, false, conn.reader, conn); err != nil {
+			reader.CloseWithError(err)
 			return nil, err
 		}
-		return conn, nil
+	} else {
+		if err := c.openStream(streamCtx, c.requestURL, sessionID, nil, false, conn.reader, conn); err != nil {
+			return nil, err
+		}
+		if mode == modeStreamUp {
+			uploadReader, uploadWriter := io.Pipe()
+			conn.writer = uploadWriter
+			go func() {
+				err := c.openStream(streamCtx, c.requestURL, sessionID, uploadReader, true, &waitReadCloser{wait: make(chan struct{})}, nil)
+				if err != nil {
+					uploadReader.CloseWithError(err)
+				}
+			}()
+		} else {
+			conn.writer = newPacketUpWriter(streamCtx, c, sessionID)
+		}
 	}
-	err := c.openStream(ctx, c.requestURL, sessionID, nil, false, conn.reader, conn)
-	if err != nil {
+	if err := streamCtx.Err(); err != nil {
 		return nil, err
 	}
-	if mode == modeStreamUp {
-		uploadReader, uploadWriter := io.Pipe()
-		conn.writer = uploadWriter
-		go func() {
-			err := c.openStream(ctx, c.requestURL, sessionID, uploadReader, true, &waitReadCloser{wait: make(chan struct{})}, nil)
-			if err != nil {
-				uploadReader.CloseWithError(err)
-			}
-		}()
-		return conn, nil
-	}
-	packetWriter := newPacketUpWriter(ctx, c, sessionID)
-	conn.writer = packetWriter
+	success = true
 	return conn, nil
 }
 
 func (c *Client) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	switch transport := c.transport.(type) {
 	case *http2.Transport:
 		transport.CloseIdleConnections()
@@ -222,6 +249,8 @@ func (c *Client) openStream(ctx context.Context, requestURL url.URL, sessionID s
 	}
 	if body == nil {
 		request.Body = nil
+	} else if closer, ok := body.(io.ReadCloser); ok {
+		request.Body = closer
 	}
 	c.fillStreamRequest(request, sessionID)
 	gotConn := make(chan struct{})
@@ -235,7 +264,7 @@ func (c *Client) openStream(ctx context.Context, requestURL url.URL, sessionID s
 			gotConnOnce.Do(func() { close(gotConn) })
 		},
 	}
-	request = request.WithContext(httptrace.WithClientTrace(context.WithoutCancel(ctx), trace))
+	request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
 	go func() {
 		response, err := c.transport.RoundTrip(request)
 		gotConnOnce.Do(func() { close(gotConn) })
@@ -255,8 +284,12 @@ func (c *Client) openStream(ctx context.Context, requestURL url.URL, sessionID s
 		}
 		responseReader.Set(response.Body)
 	}()
-	<-gotConn
-	return nil
+	select {
+	case <-gotConn:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *Client) postPacket(ctx context.Context, requestURL url.URL, sessionID string, seq string, payload []byte) error {
@@ -270,7 +303,7 @@ func (c *Client) postPacket(ctx context.Context, requestURL url.URL, sessionID s
 	}
 	c.applyPadding(request)
 	c.applyMeta(request, sessionID, seq)
-	request = request.WithContext(context.WithoutCancel(ctx))
+	request = request.WithContext(ctx)
 	response, err := c.transport.RoundTrip(request)
 	if err != nil {
 		return err
@@ -627,7 +660,6 @@ func newPacketUpWriter(ctx context.Context, client *Client, sessionID string) *p
 		ctx:       ctx,
 		client:    client,
 		sessionID: sessionID,
-		buffer:    make([]byte, 0, client.options.scMaxEachPostBytes.to),
 	}
 }
 
@@ -637,6 +669,9 @@ func (w *packetUpWriter) Write(p []byte) (int, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
 	written := len(p)
 	maxUploadSize := int(w.client.options.scMaxEachPostBytes.rand())
 	for len(p) > 0 {
@@ -681,11 +716,20 @@ func (w *packetUpWriter) flushLocked() error {
 	if minInterval.from > 0 {
 		sleepFor := time.Duration(minInterval.rand())*time.Millisecond - time.Since(w.lastWrite)
 		if sleepFor > 0 {
-			time.Sleep(sleepFor)
+			timer := time.NewTimer(sleepFor)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-w.ctx.Done():
+				w.buffer = nil
+				return w.ctx.Err()
+			}
 		}
 	}
-	payload := append([]byte(nil), w.buffer...)
-	w.buffer = w.buffer[:0]
+	// Transfer the buffer to the synchronous request; do not copy it or keep
+	// its capacity attached to an otherwise idle logical connection.
+	payload := w.buffer
+	w.buffer = nil
 	seq := strconv.FormatInt(w.seq, 10)
 	w.seq++
 	w.lastWrite = time.Now()
@@ -693,6 +737,9 @@ func (w *packetUpWriter) flushLocked() error {
 }
 
 type clientConn struct {
+	cancel     context.CancelFunc
+	closeOnce  sync.Once
+	closeErr   error
 	writer     io.WriteCloser
 	reader     *waitReadCloser
 	remoteAddr net.Addr
@@ -708,12 +755,21 @@ func (c *clientConn) Write(p []byte) (int, error) {
 }
 
 func (c *clientConn) Close() error {
-	err := c.writer.Close()
-	err2 := c.reader.Close()
-	if err != nil {
-		return err
-	}
-	return err2
+	c.closeOnce.Do(func() {
+		// Cancel first: a writer may be waiting for an HTTP response while holding
+		// its mutex. Closing it first would deadlock and retain the entire stream.
+		if c.cancel != nil {
+			c.cancel()
+		}
+		if c.writer != nil {
+			c.closeErr = c.writer.Close()
+		}
+		err := c.reader.Close()
+		if c.closeErr == nil {
+			c.closeErr = err
+		}
+	})
+	return c.closeErr
 }
 
 func (c *clientConn) LocalAddr() net.Addr {
@@ -737,44 +793,63 @@ func (c *clientConn) SetWriteDeadline(t time.Time) error {
 }
 
 type waitReadCloser struct {
-	wait chan struct{}
-	once sync.Once
-	body io.ReadCloser
-	err  error
+	wait   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	body   io.ReadCloser
+	err    error
+	closed bool
 }
 
 func (r *waitReadCloser) Set(body io.ReadCloser) {
+	r.mu.Lock()
+	if r.closed || r.err != nil || r.body != nil {
+		r.mu.Unlock()
+		body.Close()
+		return
+	}
 	r.body = body
 	r.once.Do(func() { close(r.wait) })
+	r.mu.Unlock()
 }
 
 func (r *waitReadCloser) CloseWithError(err error) {
-	r.err = err
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.body == nil && r.err == nil {
+		r.err = err
+	}
 	r.once.Do(func() { close(r.wait) })
 }
 
 func (r *waitReadCloser) Read(p []byte) (int, error) {
-	if r.body == nil && r.err == nil {
-		<-r.wait
+	<-r.wait
+	r.mu.Lock()
+	body, err := r.body, r.err
+	r.mu.Unlock()
+	if err != nil {
+		return 0, err
 	}
-	if r.err != nil {
-		return 0, r.err
-	}
-	if r.body == nil {
+	if body == nil {
 		return 0, io.ErrClosedPipe
 	}
-	return r.body.Read(p)
+	return body.Read(p)
 }
 
 func (r *waitReadCloser) Close() error {
-	if r.body != nil {
-		return r.body.Close()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
 	}
-	select {
-	case <-r.wait:
-	default:
-		r.err = io.ErrClosedPipe
-		r.once.Do(func() { close(r.wait) })
+	r.closed = true
+	body := r.body
+	r.body = nil
+	r.err = io.ErrClosedPipe
+	r.once.Do(func() { close(r.wait) })
+	r.mu.Unlock()
+	if body != nil {
+		return body.Close()
 	}
 	return nil
 }

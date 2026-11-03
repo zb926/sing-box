@@ -75,7 +75,7 @@ func (s *Service) Start(stage adapter.StartStage) error {
 
 func (s *Service) Close() error {
 	if s.adaptiveTimer != nil {
-		s.adaptiveTimer.stop()
+		s.adaptiveTimer.close()
 	}
 	return nil
 }

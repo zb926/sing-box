@@ -220,7 +220,7 @@ func (s *StartedService) Close() {
 func (s *StartedService) CloseService() error {
 	s.serviceAccess.Lock()
 	switch s.serviceStatus.Status {
-	case ServiceStatus_STARTING, ServiceStatus_STARTED:
+	case ServiceStatus_STARTING, ServiceStatus_STARTED, ServiceStatus_FATAL:
 	default:
 		s.serviceAccess.Unlock()
 		return os.ErrInvalid

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/http2transport"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -48,13 +49,16 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		transport = &http2.Transport{
-			ReadIdleTimeout: time.Duration(options.IdleTimeout),
-			PingTimeout:     time.Duration(options.PingTimeout),
-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-				return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
-			},
+		h2Transport, err := http2transport.New()
+		if err != nil {
+			return nil, err
 		}
+		h2Transport.ReadIdleTimeout = time.Duration(options.IdleTimeout)
+		h2Transport.PingTimeout = time.Duration(options.PingTimeout)
+		h2Transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+			return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
+		}
+		transport = h2Transport
 	}
 	if options.Method == "" {
 		options.Method = http.MethodPut
@@ -126,7 +130,8 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 		URL:    &c.requestURL,
 		Header: c.headers.Clone(),
 	}
-	request = request.WithContext(ctx)
+	requestContext, cancel := context.WithCancel(ctx)
+	request = request.WithContext(requestContext)
 	switch hostLen := len(c.host); hostLen {
 	case 0:
 		// https://github.com/v2fly/v2ray-core/blob/master/transport/internet/http/config.go#L13
@@ -137,6 +142,7 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 		request.Host = c.host[rand.Intn(hostLen)]
 	}
 	conn := NewLateHTTPConn(pipeInWriter)
+	conn.cancel = cancel
 	go func() {
 		response, err := c.transport.RoundTrip(request)
 		if err != nil {

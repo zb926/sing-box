@@ -1,6 +1,7 @@
 package oomkiller
 
 import (
+	"runtime"
 	runtimeDebug "runtime/debug"
 	"sync"
 	"time"
@@ -26,7 +27,12 @@ type adaptiveTimer struct {
 	maxInterval       time.Duration
 	checksBeforeLimit int
 	useAvailable      bool
+	reclaimMemory     bool
+	readUsage         func() uint64
+	freeMemory        func()
+	lastReclaim       time.Time
 
+	closed        bool
 	access        sync.Mutex
 	timer         *time.Timer
 	previousUsage uint64
@@ -34,6 +40,7 @@ type adaptiveTimer struct {
 }
 
 type timerConfig struct {
+	reclaimMemory     bool
 	memoryLimit       uint64
 	safetyMargin      uint64
 	minInterval       time.Duration
@@ -45,6 +52,9 @@ type timerConfig struct {
 func newAdaptiveTimer(logger log.ContextLogger, router adapter.Router, config timerConfig) *adaptiveTimer {
 	return &adaptiveTimer{
 		logger:            logger,
+		reclaimMemory:     config.reclaimMemory,
+		readUsage:         memory.Total,
+		freeMemory:        runtimeDebug.FreeOSMemory,
 		router:            router,
 		memoryLimit:       config.memoryLimit,
 		safetyMargin:      config.safetyMargin,
@@ -69,12 +79,21 @@ func (t *adaptiveTimer) startNow() {
 }
 
 func (t *adaptiveTimer) startLocked() {
-	if t.timer != nil {
+	if t.closed || t.timer != nil {
 		return
 	}
-	t.previousUsage = memory.Total()
+	t.previousUsage = t.readUsage()
 	t.lastInterval = t.minInterval
 	t.timer = time.AfterFunc(t.minInterval, t.poll)
+}
+
+// close prevents an in-flight system pressure callback from restarting the
+// timer after its service has been stopped.
+func (t *adaptiveTimer) close() {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.closed = true
+	t.stopLocked()
 }
 
 func (t *adaptiveTimer) stop() {
@@ -103,7 +122,24 @@ func (t *adaptiveTimer) poll() {
 		return
 	}
 
-	usage := memory.Total()
+	usage := t.readUsage()
+	// Reclaim idle Go pages before sacrificing live connections. Start at the
+	// safety margin so a burst has room to finish GC below the reset threshold.
+	if t.reclaimMemory && t.memoryLimit > 0 {
+		reclaimAt := t.memoryLimit - min(t.safetyMargin, t.memoryLimit)
+		if usage >= reclaimAt && (usage >= t.memoryLimit || time.Since(t.lastReclaim) >= 10*time.Second) {
+			before := usage
+			t.freeMemory()
+			t.lastReclaim = time.Now()
+			usage = t.readUsage()
+			var stats runtime.MemStats
+			runtime.ReadMemStats(&stats)
+			t.logger.Info("memory reclaim: before=", before, " after=", usage,
+				" heap_alloc=", stats.HeapAlloc, " heap_inuse=", stats.HeapInuse,
+				" heap_released=", stats.HeapReleased, " stack_inuse=", stats.StackInuse,
+				" goroutines=", runtime.NumGoroutine())
+		}
+	}
 	delta := int64(usage) - int64(t.previousUsage)
 	t.previousUsage = usage
 
@@ -132,7 +168,7 @@ func (t *adaptiveTimer) poll() {
 	if triggered {
 		t.logger.Error("memory threshold reached, usage: ", usage/(1024*1024), " MiB, resetting network")
 		t.router.ResetNetwork()
-		runtimeDebug.FreeOSMemory()
+		t.freeMemory()
 	}
 
 	var interval time.Duration

@@ -6,6 +6,7 @@ import (
 )
 
 type OOMKillerServiceOptions struct {
+	ReclaimMemory     bool                     `json:"reclaim_memory,omitempty"`
 	MemoryLimit       *byteformats.MemoryBytes `json:"memory_limit,omitempty"`
 	SafetyMargin      *byteformats.MemoryBytes `json:"safety_margin,omitempty"`
 	MinInterval       badoption.Duration       `json:"min_interval,omitempty"`

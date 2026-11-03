@@ -96,6 +96,9 @@ func (s *Service) Start(stage adapter.StartStage) error {
 
 	if s.hasTimerMode {
 		s.adaptiveTimer = newAdaptiveTimer(s.logger, s.router, s.timerConfig)
+		if s.timerConfig.reclaimMemory {
+			s.adaptiveTimer.start(0)
+		}
 		if s.memoryLimit > 0 {
 			s.logger.Info("started memory monitor with limit: ", s.memoryLimit/(1024*1024), " MiB")
 		} else {
@@ -118,7 +121,7 @@ func (s *Service) Start(stage adapter.StartStage) error {
 
 func (s *Service) Close() error {
 	if s.adaptiveTimer != nil {
-		s.adaptiveTimer.stop()
+		s.adaptiveTimer.close()
 	}
 	globalAccess.Lock()
 	for i, svc := range globalServices {
@@ -170,7 +173,7 @@ func goMemoryPressureCallback(status C.ulong) {
 				s.logger.Warn("memory pressure: ", level, ", usage: ", usage/(1024*1024), " MiB")
 			} else {
 				s.logger.Debug("memory pressure: ", level, ", usage: ", usage/(1024*1024), " MiB")
-				if s.adaptiveTimer != nil {
+				if s.adaptiveTimer != nil && !s.timerConfig.reclaimMemory {
 					s.adaptiveTimer.stop()
 				}
 			}

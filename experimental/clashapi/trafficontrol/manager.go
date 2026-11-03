@@ -33,8 +33,6 @@ type ConnectionEvent struct {
 	ClosedAt      time.Time
 }
 
-const closedConnectionsLimit = 1000
-
 type Manager struct {
 	uploadTotal   atomic.Int64
 	downloadTotal atomic.Int64
@@ -74,6 +72,11 @@ func (m *Manager) Leave(c Tracker) {
 		closedAt := time.Now()
 		metadata.ClosedAt = closedAt
 		metadataCopy := *metadata
+		// Connection history needs display metadata, not sniffing state, which
+		// may retain packet buffers or a protocol parser after the socket closes.
+		metadataCopy.Metadata.SniffContext = nil
+		metadataCopy.Metadata.SniffError = nil
+
 		m.closedConnectionsAccess.Lock()
 		if m.closedConnections.Len() >= closedConnectionsLimit {
 			m.closedConnections.PopFront()

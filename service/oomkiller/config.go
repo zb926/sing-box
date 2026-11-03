@@ -41,6 +41,7 @@ func buildTimerConfig(options option.OOMKillerServiceOptions, memoryLimit uint64
 	}
 
 	return timerConfig{
+		reclaimMemory:     options.ReclaimMemory,
 		memoryLimit:       memoryLimit,
 		safetyMargin:      safetyMargin,
 		minInterval:       minInterval,
